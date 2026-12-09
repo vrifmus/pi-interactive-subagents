@@ -12,12 +12,15 @@ import {
   mkdirSync,
   copyFileSync,
   unlinkSync,
+  realpathSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import {
   isMuxAvailable,
   muxSetupHint,
   createSurface,
+  focusZellijSurface,
+  zellijSurfaceExists,
   sendLongCommand,
   pollForExit,
   closeSurface,
@@ -28,6 +31,8 @@ import {
   renameWorkspace,
   readScreen,
 } from "./cmux.ts";
+import { chooseStagePlacement, readStagePlacement, saveStagePlacement, type StagePlacement } from "./stage-choice.ts";
+import { markStage, stageFiles, stageHandoffEnabled, watchStage, type StageFiles } from "./stage-handoff.ts";
 
 import {
   findLastAssistantMessage,
@@ -505,6 +510,7 @@ interface RunningSubagent {
   abortController?: AbortController;
   cli?: string;
   sentinelFile?: string;
+  stage?: StageFiles;
   statusState: SubagentStatusState;
   /**
    * When true, status transitions (stalled/recovered) do not wake the parent
@@ -933,7 +939,7 @@ function startWidgetRefresh() {
 async function launchSubagent(
   params: typeof SubagentParams.static,
   ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string },
-  options?: { surface?: string },
+  options?: { surface?: string; placement?: StagePlacement },
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
   const id = Math.random().toString(16).slice(2, 10);
@@ -965,11 +971,16 @@ async function launchSubagent(
     Math.random().toString(16).slice(2, 6),
   ].join("-");
   const subagentSessionFile = join(sessionDir, `${timestamp}_${uuid}.jsonl`);
+  const stage = options?.placement ? stageFiles(subagentSessionFile) : undefined;
+  if (stage) {
+    if (!agentDefs || agentDefs.cli === "claude") throw new Error("Для автопередачи нужен профиль stage для Pi.");
+    markStage(stage);
+  }
 
   // Use pre-created surface (parallel mode) or create a new one.
   // For new surfaces, pause briefly so the shell is ready before sending the command.
   const surfacePreCreated = !!options?.surface;
-  const surface = options?.surface ?? createSurface(params.name);
+  const surface = options?.surface ?? createSurface(params.name, options?.placement);
   if (!surfacePreCreated) {
     await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
   }
@@ -992,12 +1003,16 @@ async function launchSubagent(
   // Build the task message
   // Only full-context fork mode inherits prior conversation state.
   // Blank-session modes need the wrapper instructions and artifact-backed handoff.
-  const modeHint = agentDefs?.autoExit
-    ? "Complete your task autonomously."
-    : "Complete your task. When finished, call the subagent_done tool. The user can interact with you at any time.";
-  const summaryInstruction = agentDefs?.autoExit
-    ? "Your FINAL assistant message should summarize what you accomplished."
-    : "Your FINAL assistant message (before calling subagent_done or before the user exits) should summarize what you accomplished.";
+  const modeHint = stage
+    ? "Это испытание автопередачи. Не вызывай subagent_done или caller_ping."
+    : agentDefs?.autoExit
+      ? "Complete your task autonomously."
+      : "Complete your task. When finished, call the subagent_done tool. The user can interact with you at any time.";
+  const summaryInstruction = stage
+    ? "Когда пользователь попросит завершить этап, выдай полный самодостаточный итог отдельным ответом. Пользователь сам откроет /stage-finish и решит, передать ли этот ответ. Фраза пользователя не отправляет итог и не закрывает панель."
+    : agentDefs?.autoExit
+      ? "Your FINAL assistant message should summarize what you accomplished."
+      : "Your FINAL assistant message (before calling subagent_done or before the user exits) should summarize what you accomplished.";
   const denySet = resolveDenyTools(agentDefs);
   const identity = agentDefs?.body ?? params.systemPrompt ?? null;
   const systemPromptMode = agentDefs?.systemPromptMode;
@@ -1134,7 +1149,9 @@ async function launchSubagent(
   if (params.agent) {
     envParts.push(`PI_SUBAGENT_AGENT=${shellEscape(params.agent)}`);
   }
-  if (agentDefs?.autoExit) {
+  if (stage) {
+    envParts.push("PI_SUBAGENT_APPROVAL_REQUIRED=1");
+  } else if (agentDefs?.autoExit) {
     envParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
   }
   envParts.push(`PI_SUBAGENT_SESSION=${shellEscape(subagentSessionFile)}`);
@@ -1178,7 +1195,9 @@ async function launchSubagent(
   const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
 
   const piCommand = cdPrefix + envPrefix + parts.join(" ");
-  const command = `${piCommand}; echo '__SUBAGENT_DONE_'$?'__'`;
+  const command = stage
+    ? `${piCommand}; printf '%s\\n' exited > ${shellEscape(stage.exited)}`
+    : `${piCommand}; echo '__SUBAGENT_DONE_'$?'__'`;
   const launchScriptName = `${(params.name || "subagent")
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, "")
@@ -1206,6 +1225,7 @@ async function launchSubagent(
     sessionFile: subagentSessionFile,
     launchScriptFile,
     activityFile,
+    stage,
     interactive: effectiveInteractive,
     statusState: createStatusState({
       source: "pi",
@@ -1429,12 +1449,30 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
+        let placement: StagePlacement | undefined;
+        const preferencePath = process.env.PI_STAGE_PLACEMENT_FILE;
+        if (params.agent === "stage") {
+          if (!stageHandoffEnabled(params.agent, process.env.PI_STAGE_AUTO_HANDOFF)) {
+            return { content: [{ type: "text", text: "Используй ручной перенос: выдай готовое задание, не запускай чат этапа." }], details: { status: "manual" } };
+          }
+          if (getMuxBackend() !== "zellij" || !ctx.hasUI) {
+            return { content: [{ type: "text", text: "Автоматический запуск чата этапа требует интерактивного Pi в Zellij. Выдай только готовое к переносу задание; не начинай этап в этом чате." }], details: { status: "manual" } };
+          }
+          placement = await chooseStagePlacement(ctx.ui, readStagePlacement(preferencePath), _signal);
+          if (!placement) {
+            return { content: [{ type: "text", text: "Размещение отменено. Не начинай этап и не запускай другой чат." }], details: { status: "cancelled" } };
+          }
+          params = { ...params, fork: false, interactive: true };
+        }
+
         // Validate prerequisites
         if (!isMuxAvailable()) {
           return muxUnavailableResult();
         }
 
-        if (!ctx.sessionManager.getSessionFile()) {
+        const parentSessionFile = ctx.sessionManager.getSessionFile();
+        const parentId = ctx.sessionManager.getSessionId();
+        if (!parentSessionFile) {
           return {
             content: [
               {
@@ -1447,7 +1485,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         }
 
         // Launch the subagent (creates pane, sends command)
-        const running = await launchSubagent(params, ctx);
+        const running = await launchSubagent(params, ctx, { placement });
 
         // Create a separate AbortController for the watcher
         // (the tool's signal completes when we return)
@@ -1458,8 +1496,22 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         startWidgetRefresh();
         startStatusRefresh(pi);
 
-        // Fire-and-forget: start watching in background
-        watchSubagent(running, watcherAbort.signal)
+        // Stage handoff must never enter the legacy result, ping, or fallback paths.
+        if (running.stage) {
+          void watchStage({
+            files: running.stage,
+            parentSessionFile,
+            parentReady: () => ctx.sessionManager.getSessionId() === parentId &&
+              ctx.sessionManager.getSessionFile() === parentSessionFile && ctx.isIdle() && existsSync(parentSessionFile),
+            deliver: (message) => pi.sendMessage(message, { triggerTurn: false }),
+            paneExists: () => zellijSurfaceExists(running.surface),
+            closePane: () => closeSurface(running.surface),
+            signal: AbortSignal.any([watcherAbort.signal, getModuleAbortSignal()]),
+          }).finally(() => {
+            runningSubagents.delete(running.id);
+            updateWidget();
+          });
+        } else watchSubagent(running, watcherAbort.signal)
           .then((result) => {
             updateWidget(); // reflect removal from Map immediately
 
@@ -1517,6 +1569,19 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             );
           });
 
+        if (placement) {
+          try {
+            saveStagePlacement(preferencePath, placement);
+          } catch {
+            ctx.ui.notify("Не удалось сохранить вариант размещения.", "warning");
+          }
+          try {
+            focusZellijSurface(running.surface);
+          } catch {
+            ctx.ui.notify("Чат этапа открыт, но переключить фокус не удалось.", "warning");
+          }
+        }
+
         // Return immediately
         return {
           content: [
@@ -1525,7 +1590,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               text:
                 `Sub-agent "${params.name}" launched and is now running in the background. ` +
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
-                `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
+                (running.stage
+                  ? "Итог появится в этом чате только после подтверждения пользователем в дочернем Pi. Повторно о завершении не спрашивай. "
+                  : "The results will be delivered to you automatically as a steer message when the sub-agent finishes. ") +
                 `Until then, move on to other work or tell the user you're waiting.`,
             },
           ],
@@ -1777,6 +1844,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const startTime = Date.now();
         const id = Math.random().toString(16).slice(2, 10);
 
+        if (existsSync(params.sessionPath) &&
+            (existsSync(stageFiles(params.sessionPath).marker) || existsSync(stageFiles(realpathSync(params.sessionPath)).marker))) {
+          return { content: [{ type: "text", text: "Для чата этапа обычное возобновление субагента отключено. Используйте исходную панель или ручной перенос." }], details: { status: "stage_resume_blocked" } };
+        }
         if (!isMuxAvailable()) {
           return muxUnavailableResult();
         }

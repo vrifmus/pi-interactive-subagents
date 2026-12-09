@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import type { StagePlacement } from "./stage-choice.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -496,9 +497,24 @@ function withZellijSurfaceLock<T>(callback: () => T): T {
   }
 }
 
-function createZellijSurfaceUnlocked(name: string): string {
+function createZellijSurfaceUnlocked(name: string, placement: StagePlacement): string {
   const parentPaneIdRaw = process.env.ZELLIJ_PANE_ID;
   const parentPaneId = parentPaneIdRaw ? Number(parentPaneIdRaw) : NaN;
+  if (placement === "tab") return createZellijTab(name);
+
+  const panes = Number.isInteger(parentPaneId) ? readZellijPanes() : [];
+  if (placement === "stack" || placement === "split") {
+    const tab = zellijTabPanesForParent(panes, parentPaneId);
+    if (!tab) throw new Error("Не удалось определить панель основного чата в Zellij.");
+    if (placement === "stack") {
+      const target = selectZellijStackPlacement(panes, parentPaneId)?.targetPaneId ?? parentPaneId;
+      return createZellijStackedPane(name, `pane:${target}`);
+    }
+    return parseZellijPaneSurface(zellijActionSync([
+      "new-pane", "--tab-id", String(tab.parentPane.tab_id), "--direction", "right",
+      "--name", name, "--cwd", process.cwd(),
+    ]).trim(), "new-pane --direction right");
+  }
   const minColumns = envPositiveInteger(
     "PI_SUBAGENT_ZELLIJ_MIN_COLUMNS",
     DEFAULT_ZELLIJ_SUBAGENT_MIN_COLUMNS,
@@ -508,9 +524,7 @@ function createZellijSurfaceUnlocked(name: string): string {
     DEFAULT_ZELLIJ_SUBAGENT_MIN_ROWS,
   );
 
-  const plan = Number.isInteger(parentPaneId)
-    ? selectZellijPlacement(readZellijPanes(), parentPaneId, minColumns, minRows)
-    : null;
+  const plan = selectZellijPlacement(panes, parentPaneId, minColumns, minRows);
 
   if (plan?.mode === "split") {
     return createZellijTiledPane(name, plan.tabId);
@@ -523,8 +537,12 @@ function createZellijSurfaceUnlocked(name: string): string {
   return createZellijTab(name);
 }
 
-function createZellijSurface(name: string): string {
-  return withZellijSurfaceLock(() => createZellijSurfaceUnlocked(name));
+function createZellijSurface(name: string, placement: StagePlacement): string {
+  return withZellijSurfaceLock(() => createZellijSurfaceUnlocked(name, placement));
+}
+
+export function focusZellijSurface(surface: string): void {
+  zellijActionSync(["focus-pane-id", zellijPaneId(surface)]);
 }
 
 type CmuxFocusSnapshot = {
@@ -751,7 +769,7 @@ function createCmuxSplitSurface(
  *
  * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm).
  */
-export function createSurface(name: string): string {
+export function createSurface(name: string, placement: StagePlacement = "auto"): string {
   const backend = getMuxBackend();
 
   if (backend === "cmux" && cmuxSubagentPane) {
@@ -773,7 +791,7 @@ export function createSurface(name: string): string {
   }
 
   if (backend === "zellij") {
-    return createZellijSurface(name);
+    return createZellijSurface(name, placement);
   }
 
   // On tmux, target the parent pi's pane so splits follow the agent, not the user's focus.
@@ -1185,6 +1203,12 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
     { encoding: "utf8" },
   );
   return tailLines(stdout, lines);
+}
+
+export async function zellijSurfaceExists(surface: string): Promise<boolean> {
+  const panes = JSON.parse(await zellijActionAsync(["list-panes", "--all", "--json"]));
+  return panes.some((pane: { id: number; is_plugin: boolean }) =>
+    !pane.is_plugin && String(pane.id) === zellijPaneId(surface));
 }
 
 /**

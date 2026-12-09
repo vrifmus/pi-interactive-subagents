@@ -12,7 +12,7 @@ import { execFileSync } from "node:child_process";
 import {
   mkdtempSync,
   mkdirSync,
-  cpSync,
+  writeFileSync,
   readdirSync,
   rmSync,
   existsSync,
@@ -126,6 +126,13 @@ export function focusSurface(backend: MuxBackend, surface: string): void {
     return;
   }
 
+  if (backend === "zellij") {
+    if (getFocusedSurface(backend) !== surface) {
+      execFileSync("zellij", ["action", "focus-pane-id", getSurfacePane(backend, surface)], { encoding: "utf8" });
+    }
+    return;
+  }
+
   throw new Error(`Focus helpers are not implemented for ${backend}`);
 }
 
@@ -147,6 +154,17 @@ export function getFocusedSurface(backend: MuxBackend): string | null {
     }
   }
 
+  if (backend === "zellij") {
+    const tabs = JSON.parse(execFileSync("zellij", ["action", "list-tabs", "--state", "--json"], { encoding: "utf8" })) as
+      { tab_id: number; active: boolean }[];
+    const tab = tabs.find((candidate) => candidate.active);
+    if (!tab) return null;
+    const panes = JSON.parse(execFileSync("zellij", ["action", "list-panes", "--tab", "--state", "--json"], { encoding: "utf8" })) as
+      { id: number; tab_id: number; is_plugin: boolean; is_focused: boolean }[];
+    const pane = panes.find((candidate) => candidate.tab_id === tab.tab_id && !candidate.is_plugin && candidate.is_focused);
+    return pane ? `pane:${pane.id}` : null;
+  }
+
   throw new Error(`Focus helpers are not implemented for ${backend}`);
 }
 
@@ -157,6 +175,7 @@ export function getSurfacePane(backend: MuxBackend, surface: string): string | n
   }
 
   if (backend === "tmux") return surface;
+  if (backend === "zellij" && /^pane:\d+$/.test(surface)) return surface.slice("pane:".length);
 
   throw new Error(`Pane lookup is not implemented for ${backend}`);
 }
@@ -204,7 +223,11 @@ export function createTestEnv(backend: MuxBackend): TestEnv {
   if (existsSync(TEST_AGENTS_SRC)) {
     for (const file of readdirSync(TEST_AGENTS_SRC)) {
       if (file.endsWith(".md")) {
-        cpSync(join(TEST_AGENTS_SRC, file), join(agentsDir, file));
+        // Pi agent definitions require LF, even when Git checks these fixtures out as CRLF.
+        const definition = readFileSync(join(TEST_AGENTS_SRC, file), "utf8")
+          .replaceAll("\r\n", "\n")
+          .replace(/^model:[^\n]*$/m, () => `model: ${TEST_MODEL}`);
+        writeFileSync(join(agentsDir, file), definition, "utf8");
       }
     }
   }

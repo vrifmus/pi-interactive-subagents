@@ -18,7 +18,8 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import {
   getAvailableBackends,
   setBackend,
@@ -31,7 +32,6 @@ import {
   waitForFile,
   sleep,
   uniqueId,
-  trackTempFile,
   readScreen,
   PI_TIMEOUT,
   type TestEnv,
@@ -63,8 +63,7 @@ for (const backend of backends) {
 
     it("spawns a subagent that writes a file and verifies the session", async () => {
       const id = uniqueId();
-      const markerFile = `/tmp/pi-integ-echo-${id}.txt`;
-      trackTempFile(env, markerFile);
+      const markerFile = join(env.dir, `pi-integ-echo-${id}.txt`);
 
       const surface = createTrackedSurface(env, `echo-${id}`);
       await sleep(1000);
@@ -73,7 +72,7 @@ for (const backend of backends) {
         `Call the subagent tool with these EXACT parameters:`,
         `  name: "Echo-${id}"`,
         `  agent: "test-echo"`,
-        `  task: "Run this bash command: echo 'PASS_${id}' > '${markerFile}'"`,
+        `  task: "Run this bash command: echo 'PASS_${id}' > '${basename(markerFile)}'"`,
         `Do not do anything else. Just call the subagent tool once.`,
         `After you receive the subagent result, say INTEGRATION_COMPLETE.`,
       ].join("\n");
@@ -113,10 +112,8 @@ for (const backend of backends) {
 
     it("keeps a long active tool call from surfacing false stalled status", async () => {
       const id = uniqueId();
-      const startFile = `/tmp/pi-integ-status-start-${id}.txt`;
-      const markerFile = `/tmp/pi-integ-status-${id}.txt`;
-      trackTempFile(env, startFile);
-      trackTempFile(env, markerFile);
+      const startFile = join(env.dir, `pi-integ-status-start-${id}.txt`);
+      const markerFile = join(env.dir, `pi-integ-status-${id}.txt`);
 
       const surface = createTrackedSurface(env, `status-${id}`);
       await sleep(1000);
@@ -125,7 +122,7 @@ for (const backend of backends) {
         `Call the subagent tool with these EXACT parameters:`,
         `  name: "Status-${id}"`,
         `  agent: "test-echo"`,
-        `  task: "Run this bash command: echo 'START_${id}' > '${startFile}'; sleep 90; echo 'STATUS_${id}' > '${markerFile}'"`,
+        `  task: "Run this bash command: echo 'START_${id}' > '${basename(startFile)}'; sleep 90; echo 'STATUS_${id}' > '${basename(markerFile)}'"`,
         `Do not do anything else. Just call the subagent tool once.`,
         `After you receive the subagent result, say STATUS_TEST_DONE.`,
       ].join("\n");
@@ -158,10 +155,8 @@ for (const backend of backends) {
 
     it("spawns two subagents in parallel and both complete", async () => {
       const id = uniqueId();
-      const fileA = `/tmp/pi-integ-para-${id}-a.txt`;
-      const fileB = `/tmp/pi-integ-para-${id}-b.txt`;
-      trackTempFile(env, fileA);
-      trackTempFile(env, fileB);
+      const fileA = join(env.dir, `pi-integ-para-${id}-a.txt`);
+      const fileB = join(env.dir, `pi-integ-para-${id}-b.txt`);
 
       const surface = createTrackedSurface(env, `parallel-${id}`);
       await sleep(1000);
@@ -172,12 +167,12 @@ for (const backend of backends) {
         `First call:`,
         `  name: "ParaA-${id}"`,
         `  agent: "test-echo"`,
-        `  task: "Run: echo 'DONE_A_${id}' > '${fileA}'"`,
+        `  task: "Run: echo 'DONE_A_${id}' > '${basename(fileA)}'"`,
         ``,
         `Second call:`,
         `  name: "ParaB-${id}"`,
         `  agent: "test-echo"`,
-        `  task: "Run: echo 'DONE_B_${id}' > '${fileB}'"`,
+        `  task: "Run: echo 'DONE_B_${id}' > '${basename(fileB)}'"`,
         ``,
         `Call both subagent tools NOW, do not wait between them.`,
       ].join("\n");
@@ -198,8 +193,7 @@ for (const backend of backends) {
 
     it("fork mode creates a child session linked to the parent", async () => {
       const id = uniqueId();
-      const markerFile = `/tmp/pi-integ-fork-${id}.txt`;
-      trackTempFile(env, markerFile);
+      const markerFile = join(env.dir, `pi-integ-fork-${id}.txt`);
 
       const surface = createTrackedSurface(env, `fork-${id}`);
       await sleep(1000);
@@ -208,7 +202,7 @@ for (const backend of backends) {
         `Call the subagent tool with these EXACT parameters:`,
         `  name: "Fork-${id}"`,
         `  fork: true`,
-        `  task: "Run this bash command: echo 'FORK_OK_${id}' > '${markerFile}'"`,
+        `  task: "Run this bash command: echo 'FORK_OK_${id}' > '${basename(markerFile)}'"`,
         `Do not set the agent parameter. Just set name, fork, and task.`,
         `After you receive the result, say FORK_COMPLETE.`,
       ].join("\n");
@@ -280,8 +274,7 @@ for (const backend of backends) {
 
     it("subagent discovers project-local test agents", async () => {
       const id = uniqueId();
-      const markerFile = `/tmp/pi-integ-discovery-${id}.txt`;
-      trackTempFile(env, markerFile);
+      const markerFile = join(env.dir, `pi-integ-discovery-${id}.txt`);
 
       const surface = createTrackedSurface(env, `discovery-${id}`);
       await sleep(1000);
@@ -293,7 +286,7 @@ for (const backend of backends) {
         `Then call the subagent tool:`,
         `  name: "Disco-${id}"`,
         `  agent: "test-echo"`,
-        `  task: "Run: echo 'DISCO_${id}' > '${markerFile}'"`,
+        `  task: "Run: echo 'DISCO_${id}' > '${basename(markerFile)}'"`,
         `After you receive the subagent result, say DISCOVERY_DONE.`,
       ].join("\n");
 
@@ -308,8 +301,7 @@ for (const backend of backends) {
 
     it("passes systemPrompt to subagent", async () => {
       const id = uniqueId();
-      const markerFile = `/tmp/pi-integ-sysprompt-${id}.txt`;
-      trackTempFile(env, markerFile);
+      const markerFile = join(env.dir, `pi-integ-sysprompt-${id}.txt`);
 
       const surface = createTrackedSurface(env, `sysprompt-${id}`);
       await sleep(1000);
@@ -319,7 +311,7 @@ for (const backend of backends) {
         `  name: "SysP-${id}"`,
         `  agent: "test-echo"`,
         `  systemPrompt: "Always start your response with CUSTOM_PROMPT_ACTIVE."`,
-        `  task: "Write 'SYSPROMPT_${id}' to ${markerFile} using bash: echo 'SYSPROMPT_${id}' > '${markerFile}'"`,
+        `  task: "Write 'SYSPROMPT_${id}' to ${basename(markerFile)} using bash: echo 'SYSPROMPT_${id}' > '${basename(markerFile)}'"`,
         `After the subagent completes, say SYSPROMPT_TEST_DONE.`,
       ].join("\n");
 

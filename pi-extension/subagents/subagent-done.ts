@@ -6,7 +6,9 @@
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Box, Text } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { checkStageReceipt, finishStage, latestStageText, stageFiles } from "./stage-handoff.ts";
 import { createSubagentActivityRecorder } from "./activity.ts";
 
 export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
@@ -84,7 +86,69 @@ export default function (pi: ExtensionAPI) {
   const subagentName = process.env.PI_SUBAGENT_NAME ?? "";
   const subagentAgent = process.env.PI_SUBAGENT_AGENT ?? "";
   const deniedToolsValue = process.env.PI_DENY_TOOLS;
-  const autoExit = process.env.PI_SUBAGENT_AUTO_EXIT === "1";
+  const childSession = process.env.PI_SUBAGENT_SESSION;
+  const files = childSession ? stageFiles(childSession) : undefined;
+  const stage = process.env.PI_SUBAGENT_APPROVAL_REQUIRED === "1" || !!(files && existsSync(files.marker));
+  const autoExit = !stage && process.env.PI_SUBAGENT_AUTO_EXIT === "1";
+  const stageLifetime = new AbortController();
+  let finishingStage = false;
+  let receiptMonitor: ReturnType<typeof setInterval> | undefined;
+  const stopReceiptMonitor = () => {
+    clearInterval(receiptMonitor);
+    receiptMonitor = undefined;
+  };
+
+  if (stage) {
+    pi.registerCommand("stage-finish", {
+      description: "Показать итог этапа и предложить передачу в основной чат",
+      handler: async (_args, ctx) => {
+        if (!ctx.hasUI || finishingStage || !files || !childSession) return;
+        const isOriginalSession = () => {
+          const current = ctx.sessionManager.getSessionFile();
+          return current !== null && resolve(current) === resolve(childSession);
+        };
+        if (!isOriginalSession() || !ctx.isIdle()) {
+          ctx.ui.notify("Откройте исходную сессию этапа и дождитесь окончания ответа.", "warning");
+          return;
+        }
+        finishingStage = true;
+        try {
+          const result = await finishStage({
+            files,
+            ui: ctx.ui,
+            getText: () => isOriginalSession() && ctx.isIdle() ? latestStageText(ctx.sessionManager.getBranch()) : undefined,
+            signal: stageLifetime.signal,
+          });
+          if (result === "received") {
+            stopReceiptMonitor();
+            ctx.shutdown();
+          }
+          if (result === "empty") ctx.ui.notify("Сначала подготовьте итог в последнем ответе этапа.", "info");
+          if (result === "waiting") {
+            ctx.ui.notify("Получение не подтверждено. Итог сохранён; /stage-finish повторит передачу того же текста.", "warning");
+            receiptMonitor ??= setInterval(() => {
+              try {
+                if (finishingStage || !isOriginalSession() || !ctx.isIdle() || !checkStageReceipt(files)) return;
+                stopReceiptMonitor();
+                ctx.shutdown();
+              } catch {
+                // Leave the pane open and keep waiting for a usable receipt.
+              }
+            }, 500);
+          }
+        } catch {
+          ctx.ui.notify("Не удалось завершить передачу. Панель оставлена открытой; повторите /stage-finish.", "warning");
+        } finally {
+          finishingStage = false;
+        }
+      },
+    });
+  }
+
+  const blockedStageTool = () => ({
+    content: [{ type: "text" as const, text: "Передача через этот инструмент в чате этапа отключена. Итог подтверждает пользователь через /stage-finish." }],
+    details: {},
+  });
   const recorder = createSubagentActivityRecorder({
     runningChildId: process.env.PI_SUBAGENT_ID,
     activityFile: process.env.PI_SUBAGENT_ACTIVITY_FILE,
@@ -253,6 +317,8 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", (event) => {
+    stageLifetime.abort();
+    stopReceiptMonitor();
     recorder.sessionShutdown((event as any).reason);
   });
 
@@ -276,6 +342,7 @@ export default function (pi: ExtensionAPI) {
       message: Type.String({ description: "What you need help with" }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      if (stage) return blockedStageTool();
       const sessionFile = process.env.PI_SUBAGENT_SESSION;
       if (!sessionFile) {
         throw new Error(
@@ -309,6 +376,7 @@ export default function (pi: ExtensionAPI) {
       "Your LAST assistant message before calling this becomes the summary returned to the caller.",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+      if (stage) return blockedStageTool();
       const sessionFile = process.env.PI_SUBAGENT_SESSION;
       recorder.subagentDone();
       if (sessionFile) {

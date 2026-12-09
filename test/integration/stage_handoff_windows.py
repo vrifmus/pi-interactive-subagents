@@ -1,0 +1,204 @@
+"""Run outside any working Pi session. Requires Pi 1.8.0, Zellij, Git Bash and pywinpty."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from winpty import PtyProcess
+
+
+def wait(fn, label, timeout=22):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if value := fn():
+                return value
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        time.sleep(0.25)
+    raise RuntimeError(f"Timed out: {label}")
+
+
+def run(root, kit):
+    evidence = root / "terminal.log"
+    work = root / "work"
+    work.mkdir()
+    agent = root / "agent"
+    (agent / "agents").mkdir(parents=True)
+    (agent / "extensions").mkdir()
+    shutil.copyfile(kit / "agent/agents/stage.md", agent / "agents/stage.md")
+    provider = agent / "extensions/stage-fixture.ts"
+    shutil.copyfile(Path(__file__).with_name("stage-handoff-provider.ts"), provider)
+    probe = Path(__file__).with_name("stage-handoff-probe.ts").resolve()
+    data = root / "zellij-data"
+    config = root / "zellij-config"
+    data.mkdir()
+    config.mkdir()
+
+    zellij, bash = shutil.which("zellij"), shutil.which("bash")
+    assert zellij and bash
+    sid = "pi-stage-handoff-" + uuid.uuid4().hex[:8]
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("ZELLIJ", "PI_SUBAGENT", "PI_SESSION", "PI_STAGE", "PI_CODING_AGENT"))
+           and key not in ("TMUX", "CMUX_SOCKET_PATH", "WEZTERM_UNIX_SOCKET")}
+    env.update(PI_CODING_AGENT_DIR=str(agent), PI_SUBAGENT_MUX="zellij", PI_STAGE_AUTO_HANDOFF="1")
+    pty = PtyProcess.spawn([zellij, "--data-dir", str(data), "--config-dir", str(config), "--session", sid,
+                            "options", "--default-shell", bash, "--session-serialization", "false",
+                            "--web-server", "false", "--show-startup-tips", "false", "--show-release-notes", "false",
+                            "--show-setup-screen", "false"], cwd=str(work), env=env, dimensions=(43, 150))
+
+    def drain():
+        with evidence.open("w", encoding="utf-8") as log:
+            try:
+                while pty.isalive():
+                    log.write(pty.read(16384))
+                    log.flush()
+            except (EOFError, OSError):
+                pass
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+
+    def zj(*args, check=True):
+        return subprocess.run([zellij, "--session", sid, *args], env=env, cwd=work, capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=8, check=check).stdout
+
+    def panes():
+        return {str(p["id"]) for p in json.loads(zj("action", "list-panes", "--all", "--json")) if not p["is_plugin"]}
+
+    def screen(pid):
+        return zj("action", "dump-screen", "--full", "--pane-id", pid)
+
+    def enter(pid, command):
+        zj("action", "write-chars", "--pane-id", pid, command)
+        time.sleep(0.35)
+        zj("action", "write", "--pane-id", pid, "13")
+
+    def event(name, probe_name=None):
+        log = work / "events.jsonl"
+        return next((e for line in log.read_text(encoding="utf-8").splitlines()
+                     if (e := json.loads(line))["event"] == name and e.get("probe") == probe_name), None)
+
+    parent_session = work / "parent.jsonl"
+
+    def deliveries():
+        return [e for line in parent_session.read_text(encoding="utf-8").splitlines()
+                if (e := json.loads(line)).get("type") == "custom_message"]
+
+    def sidecar(child, kind):
+        return Path(str(child) + ".stage-" + kind)
+
+    try:
+        parent_pane = next(iter(wait(panes, "parent shell")))
+        time.sleep(1)
+        timestamp = "2000-01-01T00:00:00.000Z"
+        parent_session.write_text(json.dumps({"type": "session", "version": 3, "id": str(uuid.uuid4()),
+                                              "timestamp": timestamp, "cwd": str(work)}) + "\n" +
+                                  json.dumps({"type": "message", "id": "0b4b1e01", "parentId": None,
+                                              "timestamp": timestamp, "message": {"role": "user", "timestamp": 0,
+                                              "content": [{"type": "text", "text": "synthetic parent seed"}]}}) + "\n",
+                                  encoding="utf-8")
+        pty.write(f"pi --session '{parent_session.as_posix()}' --no-extensions --no-skills "
+                  f"-e '{probe.as_posix()}' -e '{provider.as_posix()}' --model stage-fixture/local\r")
+        assert wait(lambda: event("ready"), "parent Pi")["validProfile"]
+        wait(lambda: "1.8.0" in screen(parent_pane), "Pi 1.8.0 banner")
+        time.sleep(1)
+
+        def launch(name):
+            before = panes()
+            enter(parent_pane, "/stage-probe " + name)
+            wait(lambda: event("placement", name), "placement menu")
+            time.sleep(0.4)
+            pty.write("\x1b[B")
+            time.sleep(0.3)
+            pty.write("\x1b[B")
+            time.sleep(0.3)
+            pty.write("\r")
+            result = wait(lambda: event("launched", name) or event("error", name), "launch")
+            assert result.get("details", {}).get("status") == "started", "stage launch failed"
+            child_session = Path(result["details"]["sessionFile"])
+            child_pane = next(iter(wait(lambda: panes() - before, "child pane")))
+            assert "PI_SUBAGENT_AUTO_EXIT" not in Path(result["details"]["launchScriptFile"]).read_text(encoding="utf-8")
+            assert "synthetic parent seed" not in child_session.read_text(encoding="utf-8")
+            wait(lambda: "STAGE-FIXTURE-END" in screen(child_pane), "child Pi fixture answer")
+            time.sleep(0.5)
+            return child_session, child_pane
+
+        child, pid = launch("confirm")
+        enter(pid, "Заверши этап")
+        wait(lambda: screen(pid).count("STAGE-FIXTURE-END") >= 2, "final draft after user's phrase")
+        assert not deliveries() and not sidecar(child, "approved").exists() and pid in panes()
+        Path(str(child) + ".exit").write_text('{"type":"ping","message":"unapproved"}', encoding="utf-8")
+
+        def menu():
+            enter(pid, "/stage-finish")
+            rendered = wait(get_menu, "native completion menu")
+            preview = rendered.rsplit("Итог, который получит основной чат:", 1)[-1]
+            assert "STAGE-FIXTURE-BEGIN" in preview and "STAGE-FIXTURE-END" in preview
+            assert "→ Вернуться к этапу" in preview
+
+        def get_menu():
+            visible = zj("action", "dump-screen", "--pane-id", pid)
+            return visible if "Передать итог и завершить этап" in visible else None
+
+        menu()
+        pty.write("\x1b")
+        wait(lambda: not get_menu(), "Escape returns to editor")
+        assert pid in panes() and not deliveries() and not sidecar(child, "approved").exists()
+        print("PASS: native preview in Pi 1.8.0; Escape neither sends nor closes", flush=True)
+        menu()
+        pty.write("\r")
+        wait(lambda: not get_menu(), "default Enter returns to editor")
+        assert pid in panes() and not deliveries() and not sidecar(child, "approved").exists()
+        print("PASS: default Enter neither sends nor closes", flush=True)
+
+        delay = work / "delay-receipt"
+        delay.touch()
+        menu()
+        pty.write("\x1b[B")
+        time.sleep(0.35)
+        pty.write("\r")
+        wait(sidecar(child, "approved").exists, "approved outbox")
+        wait(lambda: "Получение не подтверждено" in screen(pid), "receipt timeout notice", timeout=16)
+        assert pid in panes() and not deliveries() and not sidecar(child, "exited").exists()
+        print("PASS: approval without receipt leaves child Pi and pane open", flush=True)
+        delay.unlink()
+        wait(sidecar(child, "received").exists, "technical receipt")
+        received = deliveries()
+        assert len(received) == 1 and received[0]["customType"] == "stage_handoff_result"
+        assert received[0]["content"].endswith("STAGE-FIXTURE-BEGIN: 17 + 25 = 42.\n\nSTAGE-FIXTURE-END: no changes.")
+        wait(sidecar(child, "exited").exists, "graceful exit after receipt")
+        wait(lambda: pid not in panes(), "pane closes after exit")
+        wait(lambda: "Подтверждённый итог этапа" in screen(parent_pane), "visible parent result")
+        assert len(deliveries()) == 1
+        print("PASS: confirmation → persistent and visible parent result → Pi exit → pane close; no second action", flush=True)
+
+        child, pid = launch("quit")
+        enter(pid, "/stage-fixture-quit")
+        wait(sidecar(child, "exited").exists, "unapproved Pi exit")
+        time.sleep(1)
+        assert pid in panes() and len(deliveries()) == 1 and not sidecar(child, "approved").exists()
+        zj("action", "close-pane", "--pane-id", pid)
+        wait(lambda: pid not in panes(), "cleanup exited pane")
+        child, pid = launch("close")
+        zj("action", "close-pane", "--pane-id", pid)
+        wait(lambda: pid not in panes(), "external pane close")
+        time.sleep(1)
+        assert len(deliveries()) == 1 and not sidecar(child, "approved").exists()
+        print("PASS: exiting Pi or externally closing the pane without approval cannot deliver the result", flush=True)
+    finally:
+        zj("kill-session", sid, check=False)
+        zj("delete-session", sid, check=False)
+        pty.close()
+        reader.join(timeout=3)
+
+
+if __name__ == "__main__":
+    kit_path = Path(os.environ["PI_STAGE_KIT"])
+    with tempfile.TemporaryDirectory(prefix="pi-stage-handoff-") as directory:
+        run(Path(directory), kit_path)

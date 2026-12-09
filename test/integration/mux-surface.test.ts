@@ -12,7 +12,7 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { unlinkSync } from "node:fs";
+import { join } from "node:path";
 import {
   getAvailableBackends,
   setBackend,
@@ -34,7 +34,7 @@ import {
   sendEscape,
   sleep,
   uniqueId,
-  trackTempFile,
+  shellEscape,
   waitForFile,
   waitForScreen,
   type TestEnv,
@@ -197,18 +197,15 @@ for (const backend of backends) {
       await sleep(1000);
 
       const marker = uniqueId();
-      const filePath = `/tmp/pi-mux-test-${marker}.txt`;
+      const filePath = join(env.dir, `pi-mux-test-${marker}.txt`);
+      const shellPath = process.platform === "win32" ? filePath.replaceAll("\\", "/") : filePath;
 
-      sendCommand(surface, `echo "FILE_${marker}" > ${filePath} && echo "WRITTEN_${marker}"`);
+      sendCommand(surface, `echo "FILE_${marker}" > ${shellEscape(shellPath)} && echo "WRITTEN_${marker}"`);
 
       await waitForScreen(surface, new RegExp(`WRITTEN_${marker}`), 10_000, 50);
       const content = await waitForFile(filePath, 10_000, new RegExp(`FILE_${marker}`));
       assert.ok(content.includes(`FILE_${marker}`), `File content wrong. Got: ${content}`);
 
-      // Clean up
-      try {
-        unlinkSync(filePath);
-      } catch {}
     });
 
     it("delivers Escape as byte 27 to the target surface", async () => {
@@ -216,8 +213,7 @@ for (const backend of backends) {
       await sleep(1000);
 
       const marker = uniqueId();
-      const byteFile = `/tmp/pi-mux-escape-${marker}.txt`;
-      trackTempFile(env, byteFile);
+      const byteFile = join(env.dir, `pi-mux-escape-${marker}.txt`);
 
       const nodeProgram =
         "const fs = require('node:fs');" +
@@ -229,7 +225,7 @@ for (const backend of backends) {
         `fs.writeFileSync(${JSON.stringify(byteFile)}, Array.from(chunk).join(','));` +
         "process.exit(0);" +
         "});";
-      const command = `node -e ${JSON.stringify(nodeProgram)}`;
+      const command = `node -e ${shellEscape(nodeProgram)}`;
 
       sendLongCommand(surface, command);
       await waitForScreen(surface, /ESC_READY/, 15_000, 50);
