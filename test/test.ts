@@ -56,6 +56,24 @@ import {
 } from "../pi-extension/subagents/subagent-done.ts";
 import { __pollForExitTest__ } from "../pi-extension/subagents/cmux.ts";
 
+describe("Subagent working directory", () => {
+  const params = { name: "cwd-test", task: "Test cwd resolution" };
+  const { resolveSubagentPaths } = subagentsModule.__test__;
+
+  it("preserves a native absolute path with spaces", () => {
+    const cwd = join(process.cwd(), "stage work");
+    assert.equal(resolveSubagentPaths({ ...params, cwd }, null).effectiveCwd, cwd);
+  });
+
+  it("resolves a relative path from the current directory and leaves an omitted cwd unset", () => {
+    assert.equal(
+      resolveSubagentPaths({ ...params, cwd: "stage work" }, null).effectiveCwd,
+      join(process.cwd(), "stage work"),
+    );
+    assert.equal(resolveSubagentPaths(params, null).effectiveCwd, null);
+  });
+});
+
 // --- Helpers ---
 
 function createTestDir(): string {
