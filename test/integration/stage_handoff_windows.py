@@ -43,11 +43,16 @@ def run(root, kit):
     zellij, bash = shutil.which("zellij"), shutil.which("bash")
     powershell = shutil.which("powershell.exe")
     assert zellij and bash and powershell
+    shadow = root / "shadow-path"
+    shadow.mkdir()
+    # Stand in for a WSL launcher without requiring a WSL distribution.
+    shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "where.exe", shadow / "bash.exe")
     sid = "pi-stage-handoff-" + uuid.uuid4().hex[:8]
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("ZELLIJ", "PI_SUBAGENT", "PI_SESSION", "PI_STAGE", "PI_CODING_AGENT"))
            and key not in ("TMUX", "CMUX_SOCKET_PATH", "WEZTERM_UNIX_SOCKET")}
     env.update(PI_CODING_AGENT_DIR=str(agent), PI_SUBAGENT_MUX="zellij", PI_STAGE_AUTO_HANDOFF="1")
+    env["PATH"] = str(shadow) + os.pathsep + env["PATH"]
     pty = PtyProcess.spawn([zellij, "--data-dir", str(data), "--config-dir", str(config), "--session", sid,
                             "options", "--default-shell", powershell, "--session-serialization", "false",
                             "--web-server", "false", "--show-startup-tips", "false", "--show-release-notes", "false",

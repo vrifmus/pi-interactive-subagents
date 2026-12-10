@@ -1085,7 +1085,31 @@ export function bashScriptLaunchCommand(scriptPath: string, platform = process.p
 
   // Use one quoting layer regardless of whether the Windows pane runs PowerShell, cmd, or Git Bash.
   const path = scriptPath.replace(/\\/g, "/").replace(/'/g, "''");
-  const command = `& bash.exe -- '${path}'; exit $LASTEXITCODE`;
+  // Resolve inside the pane's PowerShell, but do not use its first bash.exe (it may launch WSL).
+  const command = `
+$roots = @(
+  foreach ($key in @('HKCU:\\SOFTWARE\\GitForWindows', 'HKLM:\\SOFTWARE\\GitForWindows', 'HKLM:\\SOFTWARE\\WOW6432Node\\GitForWindows')) {
+    (Get-ItemProperty -LiteralPath $key -Name InstallPath -ErrorAction SilentlyContinue).InstallPath
+  }
+  foreach ($base in @($env:ProgramW6432, $env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'))) {
+    if ($base) { Join-Path $base 'Git' }
+  }
+  foreach ($git in Get-Command git.exe -CommandType Application -All -ErrorAction SilentlyContinue) {
+    $dir = Split-Path -Parent $git.Source
+    if ((Split-Path -Leaf $dir) -in @('cmd', 'bin')) { Split-Path -Parent $dir }
+  }
+)
+foreach ($root in $roots) {
+  if (-not $root) { continue }
+  $bash = Join-Path $root 'bin/bash.exe'
+  if (Test-Path -LiteralPath $bash -PathType Leaf) {
+    & $bash -- '${path}'
+    exit $LASTEXITCODE
+  }
+}
+[Console]::Error.WriteLine('Git Bash not found. Install Git for Windows or put its cmd directory on PATH.')
+exit 127
+`;
   return `powershell.exe -NoProfile -EncodedCommand ${Buffer.from(command, "utf16le").toString("base64")}`;
 }
 
