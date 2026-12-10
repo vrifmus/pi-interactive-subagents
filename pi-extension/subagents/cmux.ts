@@ -507,8 +507,7 @@ function createZellijSurfaceUnlocked(name: string, placement: StagePlacement): s
     const tab = zellijTabPanesForParent(panes, parentPaneId);
     if (!tab) throw new Error("Не удалось определить панель основного чата в Zellij.");
     if (placement === "stack") {
-      const target = selectZellijStackPlacement(panes, parentPaneId)?.targetPaneId ?? parentPaneId;
-      return createZellijStackedPane(name, `pane:${target}`);
+      return createZellijStackedPane(name, `pane:${tab.parentPane.id}`);
     }
     return parseZellijPaneSurface(zellijActionSync([
       "new-pane", "--tab-id", String(tab.parentPane.tab_id), "--direction", "right",
@@ -1081,6 +1080,15 @@ export function sendEscape(surface: string): void {
   zellijActionSync(["write", "27"], surface);
 }
 
+export function bashScriptLaunchCommand(scriptPath: string, platform = process.platform): string {
+  if (platform !== "win32") return `bash ${shellEscape(scriptPath)}`;
+
+  // Use one quoting layer regardless of whether the Windows pane runs PowerShell, cmd, or Git Bash.
+  const path = scriptPath.replace(/\\/g, "/").replace(/'/g, "''");
+  const command = `& bash.exe -- '${path}'; exit $LASTEXITCODE`;
+  return `powershell.exe -NoProfile -EncodedCommand ${Buffer.from(command, "utf16le").toString("base64")}`;
+}
+
 /**
  * Send a long command to a pane by writing it to a script file first.
  * This avoids terminal line-wrapping issues that break commands exceeding the
@@ -1115,7 +1123,7 @@ export function sendLongCommand(
   writeFileSync(scriptPath, scriptParts.join("\n") + "\n", {
     mode: 0o755,
   });
-  sendCommand(surface, `bash ${shellEscape(scriptPath)}`);
+  sendCommand(surface, bashScriptLaunchCommand(scriptPath));
   return scriptPath;
 }
 

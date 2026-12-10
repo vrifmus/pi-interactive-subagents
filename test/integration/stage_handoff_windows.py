@@ -1,4 +1,4 @@
-"""Run outside any working Pi session. Requires Pi 1.8.0, Zellij, Git Bash and pywinpty."""
+"""Test Pi handoff in an isolated Zellij session with a Windows PowerShell default shell."""
 
 import json
 import os
@@ -41,14 +41,15 @@ def run(root, kit):
     config.mkdir()
 
     zellij, bash = shutil.which("zellij"), shutil.which("bash")
-    assert zellij and bash
+    powershell = shutil.which("powershell.exe")
+    assert zellij and bash and powershell
     sid = "pi-stage-handoff-" + uuid.uuid4().hex[:8]
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("ZELLIJ", "PI_SUBAGENT", "PI_SESSION", "PI_STAGE", "PI_CODING_AGENT"))
            and key not in ("TMUX", "CMUX_SOCKET_PATH", "WEZTERM_UNIX_SOCKET")}
     env.update(PI_CODING_AGENT_DIR=str(agent), PI_SUBAGENT_MUX="zellij", PI_STAGE_AUTO_HANDOFF="1")
     pty = PtyProcess.spawn([zellij, "--data-dir", str(data), "--config-dir", str(config), "--session", sid,
-                            "options", "--default-shell", bash, "--session-serialization", "false",
+                            "options", "--default-shell", powershell, "--session-serialization", "false",
                             "--web-server", "false", "--show-startup-tips", "false", "--show-release-notes", "false",
                             "--show-setup-screen", "false"], cwd=str(work), env=env, dimensions=(43, 150))
 
@@ -68,8 +69,11 @@ def run(root, kit):
         return subprocess.run([zellij, "--session", sid, *args], env=env, cwd=work, capture_output=True,
                               encoding="utf-8", errors="replace", timeout=8, check=check).stdout
 
+    def pane_geometry():
+        return {str(p["id"]): p for p in json.loads(zj("action", "list-panes", "--all", "--json")) if not p["is_plugin"]}
+
     def panes():
-        return {str(p["id"]) for p in json.loads(zj("action", "list-panes", "--all", "--json")) if not p["is_plugin"]}
+        return set(pane_geometry())
 
     def screen(pid):
         return zj("action", "dump-screen", "--full", "--pane-id", pid)
@@ -94,8 +98,11 @@ def run(root, kit):
         return Path(str(child) + ".stage-" + kind)
 
     try:
-        parent_pane = next(iter(wait(panes, "parent shell")))
-        time.sleep(1)
+        neighbor = next(iter(wait(panes, "left shell")))
+        zj("action", "new-pane", "--direction", "right", "--name", "Parent Pi")
+        parent_pane = next(iter(wait(lambda: panes() - {neighbor}, "parent shell")))
+        zj("action", "focus-pane-id", parent_pane)
+        wait(lambda: "PS " in screen(parent_pane), "PowerShell prompt")
         timestamp = "2000-01-01T00:00:00.000Z"
         parent_session.write_text(json.dumps({"type": "session", "version": 3, "id": str(uuid.uuid4()),
                                               "timestamp": timestamp, "cwd": str(work)}) + "\n" +
@@ -106,7 +113,6 @@ def run(root, kit):
         pty.write(f"pi --session '{parent_session.as_posix()}' --no-extensions --no-skills "
                   f"-e '{probe.as_posix()}' -e '{provider.as_posix()}' --model stage-fixture/local\r")
         assert wait(lambda: event("ready"), "parent Pi")["validProfile"]
-        wait(lambda: "1.8.0" in screen(parent_pane), "Pi 1.8.0 banner")
         time.sleep(1)
 
         def launch(name):
@@ -116,20 +122,24 @@ def run(root, kit):
             time.sleep(0.4)
             pty.write("\x1b[B")
             time.sleep(0.3)
-            pty.write("\x1b[B")
-            time.sleep(0.3)
             pty.write("\r")
             result = wait(lambda: event("launched", name) or event("error", name), "launch")
             assert result.get("details", {}).get("status") == "started", "stage launch failed"
             child_session = Path(result["details"]["sessionFile"])
             child_pane = next(iter(wait(lambda: panes() - before, "child pane")))
+            wait(lambda: "STAGE-FIXTURE-END" in screen(child_pane), "child Pi fixture answer")
+            geometry = pane_geometry()
+            parent, child, left = (geometry[pid] for pid in (parent_pane, child_pane, neighbor))
+            assert child["pane_x"] == parent["pane_x"] != left["pane_x"], "stage did not stack on parent Pi"
+            assert parent["is_suppressed"] or parent["is_collapsed"], "parent did not yield to the child stack pane"
+            assert not left["is_suppressed"] and not left["is_collapsed"], "left pane should stay expanded"
             assert "PI_SUBAGENT_AUTO_EXIT" not in Path(result["details"]["launchScriptFile"]).read_text(encoding="utf-8")
             assert "synthetic parent seed" not in child_session.read_text(encoding="utf-8")
-            wait(lambda: "STAGE-FIXTURE-END" in screen(child_pane), "child Pi fixture answer")
             time.sleep(0.5)
             return child_session, child_pane
 
         child, pid = launch("confirm")
+        print("PASS: child Pi launches from PowerShell in the parent pane's stack", flush=True)
         enter(pid, "Заверши этап")
         wait(lambda: screen(pid).count("STAGE-FIXTURE-END") >= 2, "final draft after user's phrase")
         assert not deliveries() and not sidecar(child, "approved").exists() and pid in panes()
@@ -150,7 +160,7 @@ def run(root, kit):
         pty.write("\x1b")
         wait(lambda: not get_menu(), "Escape returns to editor")
         assert pid in panes() and not deliveries() and not sidecar(child, "approved").exists()
-        print("PASS: native preview in Pi 1.8.0; Escape neither sends nor closes", flush=True)
+        print("PASS: native preview in Pi; Escape neither sends nor closes", flush=True)
         menu()
         pty.write("\r")
         wait(lambda: not get_menu(), "default Enter returns to editor")

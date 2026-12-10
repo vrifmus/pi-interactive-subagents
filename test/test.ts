@@ -1,4 +1,5 @@
 import { describe, it, before, after } from "node:test";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -19,6 +20,7 @@ import {
 
 import {
   shellEscape,
+  bashScriptLaunchCommand,
   isCmuxAvailable,
   isWezTermAvailable,
   parseCmuxFocusedSnapshot,
@@ -2376,6 +2378,28 @@ describe("cmux.ts", () => {
 
     it("returns null when the parent pane cannot be found", () => {
       assert.equal(selectZellijPlacement([pane({ id: 10 })], 99), null);
+    });
+  });
+
+  describe("Bash script launcher", () => {
+    it("keeps POSIX shell escaping on non-Windows platforms", () => {
+      assert.equal(bashScriptLaunchCommand("/tmp/a b.sh", "linux"), "bash '/tmp/a b.sh'");
+    });
+
+    it("launches Git Bash from Windows PowerShell with a native script path", {
+      skip: process.platform !== "win32" || spawnSync("bash.exe", ["--version"]).status !== 0,
+    }, () => {
+      const dir = mkdtempSync(join(tmpdir(), "pi stage's $test-"));
+      try {
+        const path = join(dir, "launch script.sh");
+        writeFileSync(path, "printf '%s\\n' SCRIPT_RAN\nexit 7\n");
+        const [program, ...args] = bashScriptLaunchCommand(path).split(" ");
+        const result = spawnSync(program, args, { encoding: "utf8", timeout: 10000 });
+        assert.equal(result.status, 7, result.error?.message ?? result.stderr);
+        assert.equal(result.stdout.trim(), "SCRIPT_RAN");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
   });
 
