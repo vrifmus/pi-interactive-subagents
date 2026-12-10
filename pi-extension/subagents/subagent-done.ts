@@ -3,12 +3,14 @@
  * - Shows agent identity + available tools as a styled widget above the editor (toggle with Ctrl+J)
  * - Provides a `subagent_done` tool for autonomous agents to self-terminate
  */
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { Box, Text } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { existsSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { checkStageReceipt, finishStage, latestStageText, stageFiles } from "./stage-handoff.ts";
+import { confirmStagePreview } from "./stage-preview.ts";
+import { renameCurrentTab } from "./cmux.ts";
 import { createSubagentActivityRecorder } from "./activity.ts";
 
 export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
@@ -98,50 +100,76 @@ export default function (pi: ExtensionAPI) {
     receiptMonitor = undefined;
   };
 
+  let previewRequested = false;
+  const isOriginalSession = (ctx: ExtensionContext) => {
+    const current = ctx.sessionManager.getSessionFile();
+    return !!current && !!childSession && resolve(current) === resolve(childSession);
+  };
+
+  async function openStagePreview(ctx: ExtensionContext) {
+    if (!ctx.hasUI || finishingStage || !files || stageLifetime.signal.aborted) return;
+    if (!isOriginalSession(ctx) || !ctx.isIdle()) {
+      ctx.ui.notify("Откройте исходную сессию этапа и дождитесь окончания ответа.", "warning");
+      return;
+    }
+    finishingStage = true;
+    try {
+      const result = await finishStage({
+        files,
+        confirm: (text, signal) => confirmStagePreview(ctx.ui, text, signal),
+        getText: () => isOriginalSession(ctx) && ctx.isIdle() ? latestStageText(ctx.sessionManager.getBranch()) : undefined,
+        signal: stageLifetime.signal,
+      });
+      if (result === "received") {
+        stopReceiptMonitor();
+        ctx.shutdown();
+      }
+      if (result === "empty") ctx.ui.notify("Сначала подготовьте итог в последнем ответе этапа.", "info");
+      if (result === "waiting") {
+        ctx.ui.notify("Получение не подтверждено. Итог сохранён; /stage-finish повторит передачу того же текста.", "warning");
+        receiptMonitor ??= setInterval(() => {
+          try {
+            if (finishingStage || !isOriginalSession(ctx) || !ctx.isIdle() || !checkStageReceipt(files)) return;
+            stopReceiptMonitor();
+            ctx.shutdown();
+          } catch {
+            // Leave the pane open and keep waiting for a usable receipt.
+          }
+        }, 500);
+      }
+    } catch {
+      ctx.ui.notify("Не удалось завершить передачу. Панель оставлена открытой; повторите /stage-finish.", "warning");
+    } finally {
+      finishingStage = false;
+    }
+  }
+
   if (stage) {
     pi.registerCommand("stage-finish", {
       description: "Показать итог этапа и предложить передачу в основной чат",
-      handler: async (_args, ctx) => {
-        if (!ctx.hasUI || finishingStage || !files || !childSession) return;
-        const isOriginalSession = () => {
-          const current = ctx.sessionManager.getSessionFile();
-          return current !== null && resolve(current) === resolve(childSession);
+      handler: (_args, ctx) => openStagePreview(ctx),
+    });
+    pi.registerTool({
+      name: "stage_ready",
+      label: "Итог готов к просмотру",
+      description: "После явного подтверждения завершения этапа запроси предпросмотр. Сразу после вызова напиши отдельным ответом полный итог. Инструмент не отправляет итог и не закрывает панель.",
+      parameters: Type.Object({}),
+      async execute(_id, _params, signal, _update, ctx) {
+        previewRequested = !signal?.aborted && ctx.hasUI && isOriginalSession(ctx);
+        return {
+          content: [{ type: "text" as const, text: "Теперь напиши самодостаточный итог отдельным ответом. Пользователь сам решает, отправлять ли его." }],
+          details: {},
         };
-        if (!isOriginalSession() || !ctx.isIdle()) {
-          ctx.ui.notify("Откройте исходную сессию этапа и дождитесь окончания ответа.", "warning");
-          return;
-        }
-        finishingStage = true;
-        try {
-          const result = await finishStage({
-            files,
-            ui: ctx.ui,
-            getText: () => isOriginalSession() && ctx.isIdle() ? latestStageText(ctx.sessionManager.getBranch()) : undefined,
-            signal: stageLifetime.signal,
-          });
-          if (result === "received") {
-            stopReceiptMonitor();
-            ctx.shutdown();
-          }
-          if (result === "empty") ctx.ui.notify("Сначала подготовьте итог в последнем ответе этапа.", "info");
-          if (result === "waiting") {
-            ctx.ui.notify("Получение не подтверждено. Итог сохранён; /stage-finish повторит передачу того же текста.", "warning");
-            receiptMonitor ??= setInterval(() => {
-              try {
-                if (finishingStage || !isOriginalSession() || !ctx.isIdle() || !checkStageReceipt(files)) return;
-                stopReceiptMonitor();
-                ctx.shutdown();
-              } catch {
-                // Leave the pane open and keep waiting for a usable receipt.
-              }
-            }, 500);
-          }
-        } catch {
-          ctx.ui.notify("Не удалось завершить передачу. Панель оставлена открытой; повторите /stage-finish.", "warning");
-        } finally {
-          finishingStage = false;
-        }
       },
+    });
+    // Older Pi versions lack this event; their manual command remains available.
+    const onSettled = pi.on as (event: "agent_settled", handler: (event: { aborted: boolean }, ctx: ExtensionContext) => void) => void;
+    onSettled.call(pi, "agent_settled", (event, ctx) => {
+      const requested = previewRequested;
+      previewRequested = false;
+      if (requested && !event.aborted && isOriginalSession(ctx) && latestStageText(ctx.sessionManager.getBranch())) {
+        void openStagePreview(ctx);
+      }
     });
   }
 
@@ -210,6 +238,13 @@ export default function (pi: ExtensionAPI) {
 
   // Show widget + status bar on session start
   pi.on("session_start", (_event, ctx) => {
+    if (stage && subagentName && process.env.ZELLIJ_PANE_ID) {
+      try {
+        renameCurrentTab(subagentName);
+      } catch {
+        // Cosmetic only; a missing Zellij session must not block the child.
+      }
+    }
     recorder.sessionStart();
     const tools = pi.getAllTools();
     toolNames = tools.map((t) => t.name).sort();
@@ -219,6 +254,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("input", () => {
+    previewRequested = false;
     recorder.input();
     // Ignore the initial task message that starts an autonomous subagent.
     // Only inputs after the first agent run has started count as user takeover.

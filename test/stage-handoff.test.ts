@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import parent, { __test__ } from "../pi-extension/subagents/index.ts";
 import child from "../pi-extension/subagents/subagent-done.ts";
-import { finishStage, latestStageText, markStage, stageFiles, stageHandoffEnabled, STAGE_OPTIONS, watchStage, type StageInboxMessage } from "../pi-extension/subagents/stage-handoff.ts";
+import { finishStage, latestStageText, markStage, stageFiles, stageHandoffEnabled, watchStage, type StageInboxMessage } from "../pi-extension/subagents/stage-handoff.ts";
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "pi-stage-handoff-"));
@@ -118,16 +118,17 @@ test("ordinary child retains both original control-tool paths", async (t) => {
 test("default Enter, Escape and aborted dialogs do not create an outbox", async (t) => {
   const f = fixture(t);
   const signal = new AbortController();
-  for (const choice of [STAGE_OPTIONS[0], undefined, STAGE_OPTIONS[1]]) {
-    const result = await finishStage({ ...f, signal: signal.signal, getText: () => "First paragraph\n\nLast paragraph.", ui: {
-      async select(title, options) {
-        assert.match(title, /First paragraph\n\nLast paragraph\.$/);
-        assert.deepEqual(options, STAGE_OPTIONS);
+  for (const approved of [false, true]) {
+    const text = "First paragraph\n\nLast paragraph.";
+    const result = await finishStage({
+      ...f, signal: signal.signal, getText: () => text,
+      async confirm(candidate) {
+        assert.equal(candidate, text);
         assert.equal(existsSync(f.files.outbox), false);
-        if (choice === STAGE_OPTIONS[1]) signal.abort();
-        return choice;
+        if (approved) signal.abort();
+        return approved;
       },
-    } });
+    });
     assert.equal(result, "cancelled");
     assert.equal(existsSync(f.files.outbox), false);
   }
@@ -137,15 +138,16 @@ test("a changed candidate must pass a new preview before it can enter the outbox
   const f = fixture(t);
   let text = "old draft";
   let count = 0;
-  const result = await finishStage({ ...f, receiptTimeoutMs: 0, getText: () => text, ui: {
-    async select(title) {
+  const result = await finishStage({
+    ...f, receiptTimeoutMs: 0, getText: () => text,
+    async confirm(candidate) {
       count++;
       assert.equal(existsSync(f.files.outbox), false);
-      assert.ok(title.endsWith(text));
+      assert.equal(candidate, text);
       text = "new draft";
-      return STAGE_OPTIONS[1];
+      return true;
     },
-  } });
+  });
   assert.equal(count, 2);
   assert.equal(result, "waiting");
   assert.equal(JSON.parse(readFileSync(f.files.outbox, "utf8")).text, "new draft");
@@ -189,8 +191,8 @@ test("missing receipt keeps panel open; losing and retrying the receipt cannot d
   const order: string[] = [];
   const messages: StageInboxMessage[] = [];
   const text = "До\n\nПосле";
-  const finish = (select = async () => STAGE_OPTIONS[1]) => finishStage({
-    ...f, receiptTimeoutMs: 0, getText: () => text, ui: { select },
+  const finish = (confirm = async () => true) => finishStage({
+    ...f, receiptTimeoutMs: 0, getText: () => text, confirm,
   });
   assert.equal(await finish(), "waiting");
   let ready = false;

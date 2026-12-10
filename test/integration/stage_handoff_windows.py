@@ -138,6 +138,7 @@ def run(root, kit):
             assert child["pane_x"] == parent["pane_x"] != left["pane_x"], "stage did not stack on parent Pi"
             assert parent["is_suppressed"] or parent["is_collapsed"], "parent did not yield to the child stack pane"
             assert not left["is_suppressed"] and not left["is_collapsed"], "left pane should stay expanded"
+            assert child["title"] == "Stage-" + name, "stage title was replaced by the launcher command"
             assert "PI_SUBAGENT_AUTO_EXIT" not in Path(result["details"]["launchScriptFile"]).read_text(encoding="utf-8")
             assert "synthetic parent seed" not in child_session.read_text(encoding="utf-8")
             time.sleep(0.5)
@@ -145,23 +146,26 @@ def run(root, kit):
 
         child, pid = launch("confirm")
         print("PASS: child Pi launches from PowerShell in the parent pane's stack", flush=True)
-        enter(pid, "Заверши этап")
-        wait(lambda: screen(pid).count("STAGE-FIXTURE-END") >= 2, "final draft after user's phrase")
-        assert not deliveries() and not sidecar(child, "approved").exists() and pid in panes()
-        Path(str(child) + ".exit").write_text('{"type":"ping","message":"unapproved"}', encoding="utf-8")
-
-        def menu():
-            enter(pid, "/stage-finish")
-            rendered = wait(get_menu, "native completion menu")
-            preview = rendered.rsplit("Итог, который получит основной чат:", 1)[-1]
-            assert "STAGE-FIXTURE-BEGIN" in preview and "STAGE-FIXTURE-END" in preview
-            assert "→ Вернуться к этапу" in preview
-
         def get_menu():
             visible = zj("action", "dump-screen", "--pane-id", pid)
             return visible if "Передать итог и завершить этап" in visible else None
 
-        menu()
+        def menu(manual=True):
+            if manual:
+                enter(pid, "/stage-finish")
+            rendered = wait(get_menu, "completion menu")
+            preview = rendered.rsplit("Итог, который получит основной чат:", 1)[-1]
+            assert "STAGE-FIXTURE-BEGIN" in preview and "STAGE-FIXTURE-END" in preview
+            assert "**STAGE-FIXTURE-BEGIN:**" not in preview, "preview rendered raw Markdown"
+            assert "→ Вернуться к этапу" in preview
+
+        assert not get_menu(), "ordinary answer must not open the preview"
+        enter(pid, "Заверши этап")
+        menu(manual=False)
+        assert not deliveries() and not sidecar(child, "approved").exists() and pid in panes()
+        assert pane_geometry()[pid]["title"] == "Stage-confirm"
+        Path(str(child) + ".exit").write_text('{"type":"ping","message":"unapproved"}', encoding="utf-8")
+        print("PASS: named stage automatically opens a Markdown preview only after stage_ready", flush=True)
         pty.write("\x1b")
         wait(lambda: not get_menu(), "Escape returns to editor")
         assert pid in panes() and not deliveries() and not sidecar(child, "approved").exists()
@@ -186,7 +190,7 @@ def run(root, kit):
         wait(sidecar(child, "received").exists, "technical receipt")
         received = deliveries()
         assert len(received) == 1 and received[0]["customType"] == "stage_handoff_result"
-        assert received[0]["content"].endswith("STAGE-FIXTURE-BEGIN: 17 + 25 = 42.\n\nSTAGE-FIXTURE-END: no changes.")
+        assert received[0]["content"].endswith("**STAGE-FIXTURE-BEGIN:** 17 + 25 = 42.\n\nSTAGE-FIXTURE-END: no changes.")
         wait(sidecar(child, "exited").exists, "graceful exit after receipt")
         wait(lambda: pid not in panes(), "pane closes after exit")
         wait(lambda: "Подтверждённый итог этапа" in screen(parent_pane), "visible parent result")

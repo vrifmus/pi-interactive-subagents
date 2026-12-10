@@ -1005,12 +1005,12 @@ async function launchSubagent(
   // Only full-context fork mode inherits prior conversation state.
   // Blank-session modes need the wrapper instructions and artifact-backed handoff.
   const modeHint = stage
-    ? "Это испытание автопередачи. Не вызывай subagent_done или caller_ping."
+    ? "Это связанный чат этапа. Не вызывай subagent_done или caller_ping."
     : agentDefs?.autoExit
       ? "Complete your task autonomously."
       : "Complete your task. When finished, call the subagent_done tool. The user can interact with you at any time.";
   const summaryInstruction = stage
-    ? "Когда пользователь попросит завершить этап, выдай полный самодостаточный итог отдельным ответом. Пользователь сам откроет /stage-finish и решит, передать ли этот ответ. Фраза пользователя не отправляет итог и не закрывает панель."
+    ? "Только после явного подтверждения завершения вызови stage_ready, затем выдай полный самодостаточный итог отдельным ответом. Это откроет предпросмотр, но не отправит итог и не закроет панель. Если предпросмотр не открылся, пользователь может открыть его через /stage-finish."
     : agentDefs?.autoExit
       ? "Your FINAL assistant message should summarize what you accomplished."
       : "Your FINAL assistant message (before calling subagent_done or before the user exits) should summarize what you accomplished.";

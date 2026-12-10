@@ -94,20 +94,19 @@ export function checkStageReceipt(files: StageFiles): boolean {
 
 export async function finishStage(options: {
   files: StageFiles;
-  ui: Pick<ExtensionContext["ui"], "select">;
+  confirm: (text: string, signal: AbortSignal) => Promise<boolean>;
   getText: () => string | undefined;
   signal: AbortSignal;
   receiptTimeoutMs?: number;
 }): Promise<"cancelled" | "empty" | "waiting" | "received"> {
-  const { files, ui, getText, signal } = options;
+  const { files, confirm, getText, signal } = options;
   let result = approvedResult(files);
   if (!result) {
     for (;;) {
       if (signal.aborted) return "cancelled";
       const text = getText();
       if (!text?.trim()) return "empty";
-      const choice = await ui.select("Итог, который получит основной чат:\n\n" + text, [...STAGE_OPTIONS], { signal });
-      if (signal.aborted || choice !== STAGE_OPTIONS[1]) return "cancelled";
+      if (!(await confirm(text, signal)) || signal.aborted) return "cancelled";
       if (getText() !== text) continue;
       result = { id: randomUUID(), text, digest: digest(text) };
       writeAtomic(files.outbox, result);

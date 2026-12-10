@@ -8,21 +8,27 @@ export default function (pi: ExtensionAPI) {
     apiKey: "fixture",
     api: "stage-fixture",
     models: [{ id: "local", name: "Fixture", reasoning: false, input: ["text"], cost, contextWindow: 8192, maxTokens: 1024 }],
-    streamSimple(model) {
+    streamSimple(model, context) {
       const stream = createAssistantMessageEventStream();
+      const last = context.messages.at(-1);
+      const input = last?.role === "user" ? last.content : undefined;
+      const text = typeof input === "string" ? input : input?.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+      const ready = text?.trim() === "Заверши этап";
       const message = {
         role: "assistant" as const,
-        content: [{ type: "text" as const, text: "STAGE-FIXTURE-BEGIN: 17 + 25 = 42.\n\nSTAGE-FIXTURE-END: no changes." }],
+        content: ready
+          ? [{ type: "toolCall" as const, id: "fixture-stage-ready", name: "stage_ready", arguments: {} }]
+          : [{ type: "text" as const, text: "**STAGE-FIXTURE-BEGIN:** 17 + 25 = 42.\n\nSTAGE-FIXTURE-END: no changes." }],
         api: model.api,
         provider: model.provider,
         model: model.id,
         usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
-        stopReason: "stop" as const,
+        stopReason: ready ? "toolUse" as const : "stop" as const,
         timestamp: Date.now(),
       };
       queueMicrotask(() => {
         stream.push({ type: "start", partial: message });
-        stream.push({ type: "done", reason: "stop", message });
+        stream.push({ type: "done", reason: message.stopReason, message });
         stream.end(message);
       });
       return stream;
