@@ -154,7 +154,12 @@ def run(root, kit):
             if manual:
                 enter(pid, "/stage-finish")
             rendered = wait(get_menu, "completion menu")
-            preview = rendered.rsplit("Итог, который получит основной чат:", 1)[-1]
+            title = "Предпросмотр итога"
+            assert title in rendered
+            before, preview = rendered.rsplit(title, 1)
+            assert "┌" in before.splitlines()[-2], "preview has no top border"
+            assert "├" in preview and "└" in preview, "preview has no action separator or bottom border"
+            assert "Скопировать итог" in preview
             assert "STAGE-FIXTURE-BEGIN" in preview and "STAGE-FIXTURE-END" in preview
             assert "**STAGE-FIXTURE-BEGIN:**" not in preview, "preview rendered raw Markdown"
             assert "→ Вернуться к этапу" in preview

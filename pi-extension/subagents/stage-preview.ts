@@ -1,13 +1,15 @@
-import { getMarkdownTheme, type ExtensionContext } from "@mariozechner/pi-coding-agent";
-import { Markdown, matchesKey, truncateToWidth } from "@mariozechner/pi-tui";
+import { copyToClipboard, getMarkdownTheme, type ExtensionContext } from "@mariozechner/pi-coding-agent";
+import { Markdown, matchesKey, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { STAGE_OPTIONS } from "./stage-handoff.ts";
 
-export const STAGE_PREVIEW_TITLE = "Итог, который получит основной чат:";
+export const STAGE_PREVIEW_TITLE = "Предпросмотр итога";
+const choices = [STAGE_OPTIONS[0], STAGE_OPTIONS[1], "Скопировать итог"] as const;
 
 export async function confirmStagePreview(
   ui: Pick<ExtensionContext["ui"], "custom">,
   text: string,
   signal: AbortSignal,
+  copyText: (text: string) => Promise<void> = copyToClipboard,
 ): Promise<boolean> {
   if (signal.aborted) return false;
   return ui.custom<boolean>((tui, theme, keys, done) => {
@@ -15,41 +17,77 @@ export async function confirmStagePreview(
     let selected = 0;
     let offset = 0;
     let pageSize = 1;
+    let copyStatus: "copying" | "ok" | "error" | undefined;
+    let disposed = false;
+    const copy = async () => {
+      if (copyStatus === "copying") return;
+      copyStatus = "copying";
+      tui.requestRender();
+      try {
+        await copyText(text);
+        copyStatus = "ok";
+      } catch {
+        copyStatus = "error";
+      }
+      if (!disposed) tui.requestRender();
+    };
     const abort = () => done(false);
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) queueMicrotask(abort);
 
     return {
       render(width) {
-        const lines = markdown.render(width);
-        pageSize = Math.max(1, Math.floor(tui.terminal.rows * 0.6) - 5);
+        if (width <= 0) return [];
+        const framed = width >= 8;
+        const inner = framed ? width - 4 : width;
+        const fit = (s: string) => truncateToWidth(s, inner, "");
+        const border = (s: string) => theme.fg("borderAccent", s);
+        const rule = (left: string, right: string) => border(left + "─".repeat(width - 2) + right);
+        const row = (s: string) => {
+          const content = fit(s);
+          if (!framed) return content;
+          return border("│") + " " + content + " ".repeat(inner - visibleWidth(content) + 1) + border("│");
+        };
+        const lines = markdown.render(inner);
+        pageSize = Math.max(1, Math.floor(tui.terminal.rows * 0.6) - 8);
         offset = Math.min(offset, Math.max(0, lines.length - pageSize));
         const pages = lines.length > pageSize
-          ? `PgUp/PgDn: строки ${offset + 1}–${Math.min(offset + pageSize, lines.length)} из ${lines.length} · `
+          ? `PgUp/PgDn: ${offset + 1}–${Math.min(offset + pageSize, lines.length)} из ${lines.length}`
           : "";
+        const hint = copyStatus === "copying" ? theme.fg("dim", "Копирую…")
+          : copyStatus === "ok" ? theme.fg("success", "Итог скопирован в буфер обмена")
+          : copyStatus === "error" ? theme.fg("warning", "Буфер обмена недоступен")
+          : theme.fg("dim", "↑↓ выбор · Enter подтвердить · Esc вернуться");
         return [
-          truncateToWidth(theme.bold(STAGE_PREVIEW_TITLE), width),
-          "",
-          ...lines.slice(offset, offset + pageSize),
-          "",
-          ...STAGE_OPTIONS.map((choice, i) => truncateToWidth(
-            selected === i ? theme.fg("accent", `→ ${choice}`) : `  ${choice}`, width,
-          )),
-          truncateToWidth(theme.fg("dim", `${pages}↑↓ выбор · Enter подтвердить · Esc отменить`), width),
+          ...(framed ? [rule("┌", "┐")] : []),
+          row(theme.bold(STAGE_PREVIEW_TITLE)),
+          ...lines.slice(offset, offset + pageSize).map(row),
+          ...(pages ? [row(theme.fg("dim", pages))] : []),
+          framed ? rule("├", "┤") : "",
+          ...choices.map((choice, i) => row(selected === i ? theme.fg("accent", `→ ${choice}`) : `  ${choice}`)),
+          row(hint),
+          ...(framed ? [rule("└", "┘")] : []),
         ];
       },
       handleInput(data) {
         if (keys.matches(data, "tui.select.cancel") || matchesKey(data, "ctrl+c")) return done(false);
-        if (keys.matches(data, "tui.select.confirm")) return done(selected === 1);
-        if (keys.matches(data, "tui.select.up")) selected = 0;
-        else if (keys.matches(data, "tui.select.down")) selected = 1;
+        if (keys.matches(data, "tui.select.confirm")) {
+          if (selected === 2) void copy();
+          else done(selected === 1);
+          return;
+        }
+        if (keys.matches(data, "tui.select.up")) selected = Math.max(0, selected - 1);
+        else if (keys.matches(data, "tui.select.down")) selected = Math.min(choices.length - 1, selected + 1);
         else if (matchesKey(data, "pageUp")) offset = Math.max(0, offset - pageSize);
         else if (matchesKey(data, "pageDown")) offset += pageSize;
         else return;
         tui.requestRender();
       },
       invalidate: () => markdown.invalidate(),
-      dispose: () => signal.removeEventListener("abort", abort),
+      dispose: () => {
+        disposed = true;
+        signal.removeEventListener("abort", abort);
+      },
     };
   });
 }
