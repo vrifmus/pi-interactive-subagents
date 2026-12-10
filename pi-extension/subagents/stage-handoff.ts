@@ -81,7 +81,10 @@ export function latestStageText(entries: ReturnType<ExtensionContext["sessionMan
     if (msg.role !== "assistant") continue;
     if (msg.stopReason !== "stop") return undefined;
     const text = msg.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
-    return text.trim() ? text : undefined;
+    // A standalone workflow question belongs to the stage chat, not the result.
+    const footer = /(?:^|\r?\n) {0,3}Можно завершить этап\?$/u.exec(text.trimEnd());
+    const result = footer ? text.slice(0, footer.index).trimEnd() : text;
+    return result.trim() ? result : undefined;
   }
 }
 

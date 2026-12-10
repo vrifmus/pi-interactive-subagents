@@ -36,6 +36,8 @@ export async function confirmStagePreview(
     if (signal.aborted) queueMicrotask(abort);
 
     return {
+      // Let the focused preview receive PageUp/PageDown before the fullscreen transcript.
+      capturesViewportInput: true,
       render(width) {
         if (width <= 0) return [];
         const framed = width >= 8;
@@ -60,7 +62,7 @@ export async function confirmStagePreview(
           : theme.fg("dim", "↑↓ выбор · Enter подтвердить · Esc вернуться");
         return [
           ...(framed ? [rule("┌", "┐")] : []),
-          row(theme.bold(STAGE_PREVIEW_TITLE)),
+          row(theme.fg("dim", STAGE_PREVIEW_TITLE)),
           ...lines.slice(offset, offset + pageSize).map(row),
           ...(pages ? [row(theme.fg("dim", pages))] : []),
           framed ? rule("├", "┤") : "",

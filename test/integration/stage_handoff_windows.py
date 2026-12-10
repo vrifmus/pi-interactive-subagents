@@ -31,6 +31,7 @@ def run(root, kit):
     agent = root / "agent"
     (agent / "agents").mkdir(parents=True)
     (agent / "extensions").mkdir()
+    (agent / "settings.json").write_text(json.dumps({"tuiMode": "fullscreen"}), encoding="utf-8")
     shutil.copyfile(kit / "agent/agents/stage.md", agent / "agents/stage.md")
     provider = agent / "extensions/stage-fixture.ts"
     shutil.copyfile(Path(__file__).with_name("stage-handoff-provider.ts"), provider)
@@ -215,6 +216,75 @@ def run(root, kit):
         time.sleep(1)
         assert len(deliveries()) == 1 and not sidecar(child, "approved").exists()
         print("PASS: exiting Pi or externally closing the pane without approval cannot deliver the result", flush=True)
+
+        def real_launch_result():
+            for line in parent_session.read_text(encoding="utf-8").splitlines():
+                msg = json.loads(line).get("message", {})
+                if msg.get("toolCallId") == "fixture-subagent":
+                    return msg
+
+        before = panes()
+        enter(parent_pane, "Launch real stage")
+        def real_placement():
+            rendered = screen(parent_pane)
+            return rendered if "Как открыть чат этапа" in rendered else None
+
+        placement = wait(real_placement, "real tool placement")
+        if "Стек (по умолчанию)" not in placement:
+            pty.write("\x1b[B")
+        time.sleep(0.35)
+        pty.write("\r")
+        launched = wait(real_launch_result, "real subagent tool result")
+        assert launched.get("details", {}).get("status") == "started", "real subagent tool did not launch"
+        child = Path(launched["details"]["sessionFile"])
+        pid = next(iter(wait(lambda: panes() - before, "real tool child pane")))
+        wait(lambda: "STAGE-FIXTURE-END" in screen(pid), "real tool child answer")
+        enter(pid, "Prepare long stage draft")
+        wait(lambda: "Можно завершить этап?" in screen(pid), "workflow question in transcript")
+        enter(pid, "/stage-finish")
+
+        def preview_text():
+            visible = get_menu()
+            return visible.rsplit("Предпросмотр итога", 1)[-1] if visible else ""
+
+        first_page = wait(preview_text, "first page of the long preview")
+        assert "STAGE-FIXTURE-BEGIN" in first_page and "STAGE-FIXTURE-END" not in first_page
+        assert "PgUp/PgDn: 1–" in first_page
+        pty.write("\x1b[6~")
+        wait(lambda: preview_text() and "PgUp/PgDn: 1–" not in preview_text(), "PageDown scrolls only preview")
+        for _ in range(20):
+            if "STAGE-FIXTURE-END" in preview_text():
+                break
+            pty.write("\x1b[6~")
+            time.sleep(0.15)
+        last_page = preview_text()
+        assert "STAGE-FIXTURE-END" in last_page and "Можно завершить этап?" not in last_page
+        for _ in range(20):
+            if "STAGE-FIXTURE-BEGIN" in preview_text():
+                break
+            pty.write("\x1b[5~")
+            time.sleep(0.15)
+        assert "PgUp/PgDn: 1–" in preview_text() and "STAGE-FIXTURE-BEGIN" in preview_text()
+        pty.write("\x1b")
+        wait(lambda: not get_menu(), "Escape closes long preview")
+        pty.write("\x1b[5~")
+        wait(lambda: "Можно завершить этап?" not in screen(pid), "PageUp scrolls transcript after Escape")
+        pty.write("\x1b[6~")
+        wait(lambda: "Можно завершить этап?" in screen(pid), "PageDown scrolls transcript after Escape")
+
+        enter(pid, "/stage-finish")
+        wait(preview_text, "reopen long preview")
+        pty.write("\x1b[B")
+        time.sleep(0.35)
+        pty.write("\r")
+        wait(sidecar(child, "approved").exists, "real tool approved outbox")
+        wait(sidecar(child, "received").exists, "real tool receipt after parent turn settles")
+        wait(lambda: pid not in panes(), "real tool pane closes after receipt")
+        assert len(deliveries()) == 2 and parent_pane in panes()
+        assert deliveries()[-1]["content"].endswith("STAGE-FIXTURE-END: no changes.")
+        assert "Можно завершить этап?" not in deliveries()[-1]["content"]
+        print("PASS: fullscreen paging stays inside preview; workflow question stays outside the delivered result", flush=True)
+        print("PASS: model-invoked subagent delivers the approved result exactly once", flush=True)
     finally:
         zj("kill-session", sid, check=False)
         zj("delete-session", sid, check=False)

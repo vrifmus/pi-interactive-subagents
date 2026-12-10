@@ -14,16 +14,26 @@ export default function (pi: ExtensionAPI) {
       const input = last?.role === "user" ? last.content : undefined;
       const text = typeof input === "string" ? input : input?.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
       const ready = text?.trim() === "Заверши этап";
+      const launch = text?.trim() === "Launch real stage";
+      const draft = text?.trim() === "Prepare long stage draft";
+      const result = draft
+        ? ["**STAGE-FIXTURE-BEGIN:** 17 + 25 = 42.", ...Array.from({ length: 60 }, (_, i) => `Marker ${i + 1}`),
+          "STAGE-FIXTURE-END: no changes.", "Можно завершить этап?"].join("\n\n")
+        : "**STAGE-FIXTURE-BEGIN:** 17 + 25 = 42.\n\nSTAGE-FIXTURE-END: no changes.";
       const message = {
         role: "assistant" as const,
-        content: ready
-          ? [{ type: "toolCall" as const, id: "fixture-stage-ready", name: "stage_ready", arguments: {} }]
-          : [{ type: "text" as const, text: "**STAGE-FIXTURE-BEGIN:** 17 + 25 = 42.\n\nSTAGE-FIXTURE-END: no changes." }],
+        content: launch
+          ? [{ type: "toolCall" as const, id: "fixture-subagent", name: "subagent", arguments: {
+            name: "Stage-real", agent: "stage", task: "Isolated local fixture. No network or edits.", model: "stage-fixture/local",
+          } }]
+          : ready
+            ? [{ type: "toolCall" as const, id: "fixture-stage-ready", name: "stage_ready", arguments: {} }]
+            : [{ type: "text" as const, text: result }],
         api: model.api,
         provider: model.provider,
         model: model.id,
         usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
-        stopReason: ready ? "toolUse" as const : "stop" as const,
+        stopReason: ready || launch ? "toolUse" as const : "stop" as const,
         timestamp: Date.now(),
       };
       queueMicrotask(() => {

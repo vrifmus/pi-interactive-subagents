@@ -165,6 +165,22 @@ test("latest candidate never falls back to a previous answer after a new input, 
   }
 });
 
+test("only the standalone closing question is excluded from a stage result", () => {
+  const latest = (text: string) => latestStageText([{
+    type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] },
+  }] as Parameters<typeof latestStageText>[0]);
+  const body = "# Итог\n\nТекст.";
+  assert.equal(latest(`${body}\r\n\r\nМожно завершить этап? \r\n`), body);
+  assert.equal(latest("Можно завершить этап?"), undefined);
+  for (const text of [
+    "Цитата: Можно завершить этап?",
+    "> Можно завершить этап?",
+    "```text\nМожно завершить этап?\n```",
+    "    Можно завершить этап?",
+    "Можно завершить этап?\n\nА вот и итог.",
+  ]) assert.equal(latest(text), text);
+});
+
 for (const cause of ["pi exit", "pane closed", "shutdown watcher"]) {
   test(`${cause} cannot deliver via legacy sidecar, terminal sentinel, or session fallback`, async (t) => {
     const f = fixture(t);
